@@ -65,6 +65,7 @@ def refine(
     strip_ratio: float = 0.0,
     strip_max_growth: float = 2.0,
     strip_gated: bool = True,
+    locked_face_tags: np.ndarray | list[int] | None = None,
 ) -> RefineResult:
     """Refine a tetrahedral mesh locally until it has ``(1 + growth)`` times as many tets.
 
@@ -124,6 +125,8 @@ def refine(
         strip_max_growth: Strip regularisation stops once it has grown the tet count by
             this fraction.
         strip_gated: Only regularise strips in high-error regions (see above).
+        locked_face_tags: Face tags whose nodes the improvement step does not move or flip (they are still
+            refined). Used for port faces, so unrefined port faces keep their triangulation.
     """
     nodes = np.ascontiguousarray(nodes, dtype=np.float64)
     tets = np.ascontiguousarray(tets, dtype=np.int64)
@@ -165,6 +168,7 @@ def refine(
         float(strip_ratio),
         float(strip_max_growth),
         bool(strip_gated),
+        np.ascontiguousarray(locked_face_tags if locked_face_tags is not None else [], dtype=np.int32).reshape(-1),
     )
     return RefineResult(**out)
 

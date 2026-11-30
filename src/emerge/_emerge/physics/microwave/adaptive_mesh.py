@@ -125,3 +125,61 @@ def compute_error_estimate(
 
     error = np.max(np.array(errors), axis=0)
     return error, sizes
+
+
+# [Written by Claude]
+def compute_error_per_excitation(field: MWField, pec_tris: list[int]) -> tuple[list, np.ndarray]:
+    """The residual error indicator of every excitation of a field solution.
+
+    Returns:
+        (keys, errors): the excitation keys and an (n_excitations, n_tets) array.
+    """
+    mesh = field.mesh
+    pec_tris = np.sort(np.unique(np.array(pec_tris))).astype(np.int64)
+    keys, errors = [], []
+    for key, excitation in field._fields.items():
+        error, _ = compute_error_single(
+            mesh.nodes, mesh.tets, mesh.tris, mesh.edges, mesh.centers, excitation, mesh.edge_lengths, mesh.areas,
+            mesh.tet_to_edge, mesh.tet_to_tri, mesh.tri_centers, mesh.tri_to_tet, field.basis.tet_to_field,
+            field._der, field._dur, pec_tris, field.k0, field.basis.dofcodes3d,
+        )
+        keys.append(key)
+        errors.append(np.asarray(error))
+    return keys, np.array(errors)
+
+
+# [Written by Claude]
+def combine_indicators(errors: np.ndarray, keys: list, mode: str = "goal", targets=None) -> np.ndarray:
+    """Combine the per-excitation indicators of one frequency into one refinement indicator per tet.
+
+    "max": the largest indicator of any excitation (the field is poor somewhere, whatever it is used for).
+
+    "goal": goal oriented, for the S-parameters. With the solution of port i as the adjoint of S_ij (reciprocity),
+    the error of S_ij is bounded by Σ_K η_K(E_j)·η_K(E_i), the local residual of the excited field times the local
+    error of the adjoint field. The indicator is √(Σ_(i,j) η_i·η_j) over the target pairs, so it scales like η
+    (as the refinement assumes). All pairs by default (= Σ_i η_i); targets=[(2, 1)] adapts for S21 only: then a
+    region only matters if both port 1 and port 2 fields have error there.
+
+    Args:
+        errors: (n_excitations, n_tets)
+        keys: The excitation key (port number) of every row
+        mode: "goal" or "max"
+        targets: Optional list of (i, j) port pairs.
+    """
+    if mode == "max":
+        return np.max(errors, axis=0)
+    if mode != "goal":
+        raise ValueError(f"Unknown error indicator {mode!r}, use 'goal' or 'max'.")
+    if targets is None:
+        return np.sum(errors, axis=0)
+    row = {k: n for n, k in enumerate(keys)}
+    total = np.zeros(errors.shape[1])
+    used = 0
+    for i, j in targets:
+        if i in row and j in row:
+            total += errors[row[i]] * errors[row[j]]
+            used += 1
+    if used == 0:
+        logger.warning(f"None of the target S-parameters {targets} has both ports excited; using all ports.")
+        return np.sum(errors, axis=0)
+    return np.sqrt(total)

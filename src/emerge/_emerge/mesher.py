@@ -46,6 +46,52 @@ def _curve_sampling(curve_tags: list[int], size: float) -> int:
     length = max((gmsh.model.occ.getMass(1, tag) for tag in curve_tags), default=0.0)
     return max(100, int(np.ceil(2 * length / size)) + 1)
 
+# [Written by Claude]
+def _growth_distance(size: float, max_size: float, growth_rate: float = 3.0) -> float:
+    """The distance over which a Threshold field grows from size to max_size, as in Mesher.set_boundary_size."""
+    return max((growth_rate * max_size - size) / (growth_rate - 1), size)
+
+
+# [Written by Claude]
+def _conductivity(material) -> float:
+    """The (real, scalar) conductivity of a material in S/m, 0 if it has none."""
+    try:
+        return float(np.real(material.cond.value))
+    except Exception:
+        return 0.0
+
+
+# [Written by Claude]
+def _relative_permeability(material) -> float:
+    """The real part of the (scalar) relative permeability of a material, at least 1."""
+    try:
+        return max(1.0, float(np.real(material.ur.value)))
+    except Exception:
+        return 1.0
+
+
+# [Written by Claude]
+def _max_curvature(dim: int, tag: int) -> float:
+    """The largest curvature (1/radius, modelling units) of a curve or surface, sampled on its parametrization.
+
+    Returns 0 for straight curves and flat faces.
+    """
+    lo, hi = gmsh.model.getParametrizationBounds(dim, tag)
+    if dim == 1:
+        params = np.linspace(lo[0], hi[0], 33)
+    else:
+        u = np.linspace(lo[0], hi[0], 9)
+        v = np.linspace(lo[1], hi[1], 9)
+        uu, vv = np.meshgrid(u, v)
+        params = np.column_stack([uu.ravel(), vv.ravel()]).ravel()
+    try:
+        k = np.abs(np.asarray(gmsh.model.getCurvature(dim, tag, params), dtype=np.float64))
+    except Exception:
+        return 0.0
+    k = k[np.isfinite(k)]
+    return float(k.max()) if k.size else 0.0
+
+
 class MeshError(Exception):
     pass
 
@@ -104,6 +150,23 @@ class Mesher:
 
         self._scale: float = 1.0
         self.global_max_size: float | None = None  # physical meters, see set_global_max_size
+
+        # [Written by Claude] Situational awareness of the initial mesh (see set_curvature_meshing,
+        # set_conductor_meshing, set_gap_refinement and set_edge_refinement).
+        self.wavelength: float | None = None  # free space wavelength at the highest frequency (physical meters)
+        self.curvature_mode: str = "deviation"  # "deviation" (sag based) or "segments" (gmsh: N per 2π)
+        self.curvature_min_segments: float = 6.0
+        self.curvature_deviation: float | None = None  # physical meters, None: wavelength / 400
+        self.coarse_conductors: bool = True
+        self.conductor_threshold: float = 1e4  # S/m, above it a volume is a surface impedance (not solved inside)
+        self.skin_depth_factor: float = 1.0
+        self.gap_refinement: bool = False
+        self.gap_quality: float = 2.0
+        self.gap_ratio: float = 0.1
+        self.edge_refinement: float | None = None
+        # Pending Distance/Threshold refinements; merged into as few gmsh fields as possible at mesh time.
+        self._dist_specs: list[dict] = []
+        self.report: dict = {}
 
     @property
     def edge_tags(self) -> list[int]:
@@ -296,9 +359,10 @@ class Mesher:
         """
         logger.debug("Starting initial mesh size computation.")
 
-        gmsh.option.setNumber(
-            "Mesh.MeshSizeFromCurvature", self.curved_boundary_segments
-        )
+        if self.curvature_mode == "segments":
+            gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", self.curved_boundary_segments)
+        else:
+            gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
 
         # Global upper limit on every element (gmsh default 1e22 = no limit). Always set, so a limit
         # from a previous model does not leak into this one through gmsh's global options.
@@ -341,6 +405,27 @@ class Mesher:
             for dimtag in obj.dimtags:
                 size_mapping[dimtag] = size
 
+            # [Written by Claude] Conductors above conductor_threshold are surface impedances: the field inside them
+            # is not needed, so their interior is meshed at the free space wavelength size (the boundary keeps the
+            # sizes of its neighbours). Below the threshold the field is solved inside, and the boundary layer is
+            # refined to the skin depth where that is smaller than the wavelength size.
+            cond = _conductivity(obj.material)
+            if self.coarse_conductors and cond > self.conductor_threshold and not obj._unset_constraints:
+                coarse = self.max_size * self._scale if self.max_size is not None else size
+                if self.global_max_size is not None:
+                    coarse = min(coarse, self.global_max_size * self._scale)
+                self._set_size_in_domain(list(obj.tags), max(coarse, size), set_max=True)
+                self.report.setdefault("coarse_conductors", []).append(list(obj.tags))
+            elif 0 < cond <= self.conductor_threshold and self.wavelength is not None:
+                omega = 2 * np.pi * 299792458 / self.wavelength
+                urmax = _relative_permeability(obj.material)
+                delta = np.sqrt(2 / (omega * 4e-7 * np.pi * urmax * cond)) * self._scale
+                h_skin = max(self.skin_depth_factor * delta, size / 10)
+                if h_skin < size:
+                    faces = [t for _, t in gmsh.model.getBoundary(obj.dimtags, combined=True, oriented=False)]
+                    self._add_distance_spec("surfaces", faces, h_skin, size, delta, delta + _growth_distance(h_skin, size))
+                    self.report.setdefault("skin_depth", []).append((list(obj.tags), h_skin / self._scale))
+
         for (dim, tag), size in size_mapping.items():
             
             if dim == 2:
@@ -351,6 +436,14 @@ class Mesher:
             if dim == 3:
                 logger.debug(f"Setting mesh size:{1000 * size:.3f}mm in domains: {tag}")
                 self._set_size_in_domain([tag,],size,)
+
+        if self.curvature_mode != "segments":
+            self._configure_curvature_size()
+        if self.gap_refinement:
+            self._configure_gap_size()
+        if self.edge_refinement is not None:
+            self._configure_edge_size()
+        self._build_distance_fields()
 
         gmsh.model.mesh.field.setNumbers(
             mintag, "FieldsList", self.mesh_fields
@@ -373,6 +466,255 @@ class Mesher:
                 f"Setting aux size definition: {1000 * size:.3f}mm in domain {tag}."
             )
             gmsh.model.mesh.setSize([tag,],size,)
+
+    # ------------------------------------------------------------------------------------------------------------
+    # [Written by Claude] Situational awareness of the initial mesh
+    # ------------------------------------------------------------------------------------------------------------
+
+    def set_curvature_meshing(
+        self,
+        mode: str = "deviation",
+        segments: float = 10.0,
+        min_segments: float = 6.0,
+        deviation: float | None = None,
+    ) -> None:
+        """How curved curves and faces are meshed.
+
+        "segments" is the gmsh rule: segments elements per 2π of curvature, whatever the radius. Small radii
+        (fillets, via barrels, pins) then get very small elements that have nothing to do with the wavelength.
+
+        "deviation" (default) bounds the chord deviation (sag) instead, as AEDT's surface approximation does: the
+        size h = √(8·R·δ) for a radius R and a deviation δ, but never finer than the "segments" rule and never
+        coarser than min_segments per 2π. Large radii are meshed as before, small ones more coarsely. Adaptive mesh
+        refinement projects new nodes onto the exact geometry, so curved faces that matter are refined later.
+
+        Args:
+            mode (str): "deviation" or "segments". Defaults to "deviation".
+            segments (float): Elements per 2π of curvature (the finest curvature sizing). Defaults to 10.
+            min_segments (float): The fewest elements per 2π of curvature. Defaults to 6.
+            deviation (float | None): The chord deviation in meters. None uses wavelength / 400.
+        """
+        if mode not in ("deviation", "segments"):
+            raise MeshError(f"Unknown curvature meshing mode {mode!r}, use 'deviation' or 'segments'.")
+        self.curvature_mode = mode
+        self.curved_boundary_segments = segments
+        self.curvature_min_segments = min_segments
+        self.curvature_deviation = deviation
+
+    def set_conductor_meshing(self, coarse: bool = True, threshold: float = 1e4, skin_depth_factor: float = 1.0) -> None:
+        """How conducting volumes are meshed.
+
+        Volumes with a conductivity above threshold are modelled by a surface impedance, so the field inside them is
+        not needed: with coarse=True their interior is meshed at the free space wavelength size. Below the threshold
+        the field is solved inside the volume, and the mesh at its boundary is refined to skin_depth_factor skin
+        depths where that is finer than the wavelength size (at most 10 times finer).
+
+        Args:
+            coarse (bool): Coarse interior of good conductors. Defaults to True.
+            threshold (float): The conductivity (S/m) above which a volume is a surface impedance. Defaults to 1e4.
+            skin_depth_factor (float): The element size at the boundary of a lossy volume in skin depths.
+        """
+        self.coarse_conductors = coarse
+        self.conductor_threshold = threshold
+        self.skin_depth_factor = skin_depth_factor
+
+    def set_gap_refinement(self, enabled: bool = True, quality: float = 2.0, ratio: float = 0.1) -> None:
+        """Refine the mesh along narrow gaps between different conductors (coupled lines, CPW slots, capacitor gaps).
+
+        The boundary curves of conducting objects (conducting sheets and the faces of conducting volumes; not the
+        PEC walls of the domain) are grouped into conductors (faces that share a curve). A curve closer than ratio
+        times the wavelength size to another conductor, without touching it, gets the size gap / quality, so the gap
+        is meshed with about quality elements across instead of one.
+
+        Args:
+            enabled (bool): Defaults to True.
+            quality (float): Elements across a gap. Defaults to 2.
+            ratio (float): Gaps narrower than ratio * the wavelength size are refined. Defaults to 0.1.
+        """
+        self.gap_refinement = enabled
+        self.gap_quality = quality
+        self.gap_ratio = ratio
+
+    def set_edge_refinement(self, factor: float | None = 0.1) -> None:
+        """Refine the mesh along the edges of all conducting sheets to factor times the wavelength size.
+
+        Off by default: the error estimate of adaptive mesh refinement finds the edges that matter.
+
+        Args:
+            factor (float | None): The size at the edges relative to the wavelength size. None switches it off.
+        """
+        self.edge_refinement = factor
+
+    def _is_conductor(self, material) -> bool:
+        return _conductivity(material) > self.conductor_threshold
+
+    def _add_distance_spec(
+        self, kind: str, tags: list[int], size: float, max_size: float, dist_min: float, dist_max: float
+    ) -> None:
+        """Queue a Distance + Threshold refinement (modelling units). Built by _build_distance_fields."""
+        tags = [int(t) for t in tags]
+        if not tags:
+            return
+        self._dist_specs.append(
+            dict(kind=kind, tags=tags, size=float(size), max_size=float(max_size), dmin=float(dist_min),
+                 dmax=float(max(dist_max, dist_min * 1.0001)))
+        )
+
+    def _build_distance_fields(self) -> None:
+        """Turn the queued Distance refinements into gmsh fields, one Distance + Threshold pair per distinct
+        (kind, size, max size, distances). gmsh evaluates every field at every size query, so a few hundred trace
+        and boundary refinements in separate fields made the size evaluation the slowest part of meshing."""
+        groups: dict[tuple, list[int]] = {}
+        for spec in self._dist_specs:
+            key = (spec["kind"],) + tuple(float(f"{spec[k]:.4g}") for k in ("size", "max_size", "dmin", "dmax"))
+            groups.setdefault(key, []).extend(spec["tags"])
+        self.report["distance_specs"] = len(self._dist_specs)
+        self.report["distance_fields"] = len(groups)
+        for (kind, size, max_size, dmin, dmax), tags in groups.items():
+            tags = sorted(set(tags))
+            disttag = gmsh.model.mesh.field.add("Distance")
+            if kind == "curves":
+                gmsh.model.mesh.field.setNumbers(disttag, "CurvesList", tags)
+                gmsh.model.mesh.field.setNumber(disttag, "Sampling", _curve_sampling(tags, size))
+            else:
+                gmsh.model.mesh.field.setNumbers(disttag, "SurfacesList", tags)
+                gmsh.model.mesh.field.setNumber(disttag, "Sampling", 100)
+            thtag = gmsh.model.mesh.field.add("Threshold")
+            gmsh.model.mesh.field.setNumber(thtag, "InField", disttag)
+            gmsh.model.mesh.field.setNumber(thtag, "SizeMin", size)
+            gmsh.model.mesh.field.setNumber(thtag, "SizeMax", max_size)
+            gmsh.model.mesh.field.setNumber(thtag, "DistMin", dmin)
+            gmsh.model.mesh.field.setNumber(thtag, "DistMax", dmax)
+            self.mesh_fields.append(thtag)
+        self._dist_specs = []
+
+    def _configure_curvature_size(self) -> None:
+        """Curvature sizing by chord deviation (see set_curvature_meshing), one Constant field per size class."""
+        if self.wavelength is None and self.curvature_deviation is None:
+            gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", self.curved_boundary_segments)
+            return
+        delta = self.curvature_deviation if self.curvature_deviation is not None else self.wavelength / 400
+        delta *= self._scale
+        hmax = self.max_size * self._scale if self.max_size is not None else np.inf
+        buckets: dict[tuple[int, float], list[int]] = {}
+        n_coarser = 0
+        for dim in (1, 2):
+            for _, tag in gmsh.model.getEntities(dim):
+                kmax = _max_curvature(dim, tag)
+                if kmax <= 0:
+                    continue
+                R = 1 / kmax
+                h_fine = 2 * np.pi * R / self.curved_boundary_segments
+                h_coarse = 2 * np.pi * R / self.curvature_min_segments
+                h = min(h_coarse, max(h_fine, np.sqrt(8 * R * delta)))
+                if h >= hmax:
+                    continue
+                n_coarser += h > h_fine * 1.01
+                key = (dim, float(f"{h:.2g}"))
+                buckets.setdefault(key, []).append(tag)
+        for (dim, h), tags in buckets.items():
+            ctag = gmsh.model.mesh.field.add("Constant")
+            gmsh.model.mesh.field.set_numbers(ctag, "CurvesList" if dim == 1 else "SurfacesList", tags)
+            gmsh.model.mesh.field.set_number(ctag, "VIn", h)
+            self.mesh_fields.append(ctag)
+        self.report["curvature_fields"] = len(buckets)
+        self.report["curvature_coarser_entities"] = int(n_coarser)
+
+    def _conductor_faces(self) -> list[int]:
+        """The tags of all conducting faces of objects: conducting sheets and the boundary of conducting volumes."""
+        faces = set()
+        for obj in self.objects:
+            if not getattr(obj, "_exists", True) or not self._is_conductor(obj.material):
+                continue
+            if obj.dim == 2:
+                faces.update(int(t) for t in obj.tags)
+            elif obj.dim == 3:
+                faces.update(int(t) for _, t in gmsh.model.getBoundary(obj.dimtags, combined=True, oriented=False))
+        existing = set(self.face_tags)
+        return sorted(faces & existing)
+
+    def _configure_gap_size(self) -> None:
+        """Refine curves of conductors that are close to another conductor (see set_gap_refinement)."""
+        from scipy.spatial import cKDTree
+
+        if self.max_size is None:
+            return
+        hmax = self.max_size * self._scale
+        faces = self._conductor_faces()
+        if len(faces) < 2:
+            return
+        face_curves = {f: [abs(int(c[1])) for c in gmsh.model.getBoundary([(2, f)], combined=False, oriented=False)] for f in faces}
+        # Conductors: faces connected through shared curves (union-find)
+        parent = {f: f for f in faces}
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        curve_faces: dict[int, list[int]] = {}
+        for f, cs in face_curves.items():
+            for c in cs:
+                curve_faces.setdefault(c, []).append(f)
+        for fs in curve_faces.values():
+            for f in fs[1:]:
+                parent[find(f)] = find(fs[0])
+        curve_comp = {c: find(fs[0]) for c, fs in curve_faces.items()}
+        comps = sorted(set(curve_comp.values()))
+        if len(comps) < 2:
+            return
+        # Sample every curve at a spacing of a fraction of the gaps we look for
+        spacing = self.gap_ratio * hmax / 8
+        pts: dict[int, np.ndarray] = {}
+        for c in curve_comp:
+            lo, hi = gmsh.model.getParametrizationBounds(1, c)
+            length = gmsh.model.occ.getMass(1, c)
+            n = int(min(2000, max(5, np.ceil(length / spacing) + 1)))
+            xyz = np.asarray(gmsh.model.getValue(1, c, np.linspace(lo[0], hi[0], n))).reshape(-1, 3)
+            pts[c] = xyz
+        comp_pts = {k: np.concatenate([pts[c] for c in pts if curve_comp[c] == k]) for k in comps}
+        trees = {k: cKDTree(v) for k, v in comp_pts.items()}
+        n_refined = 0
+        touch = 1e-6 * hmax
+        for c, xyz in pts.items():
+            k = curve_comp[c]
+            d = np.min(np.stack([trees[j].query(xyz)[0] for j in comps if j != k]), axis=0)
+            # A curve that touches another conductor is a contact, not a gap
+            if np.min(d) <= touch:
+                continue
+            near = d < self.gap_ratio * hmax
+            if not np.any(near):
+                continue
+            gap = float(np.min(d[near]))
+            size = gap / self.gap_quality
+            # Only the part of the curve along the gap: a box around its near points, grown by the gap width
+            lo = xyz[near].min(axis=0) - gap
+            hi = xyz[near].max(axis=0) + gap
+            btag = gmsh.model.mesh.field.add("Box")
+            for name, val in zip(("XMin", "YMin", "ZMin", "XMax", "YMax", "ZMax"), (*lo, *hi)):
+                gmsh.model.mesh.field.setNumber(btag, name, float(val))
+            gmsh.model.mesh.field.setNumber(btag, "VIn", size)
+            gmsh.model.mesh.field.setNumber(btag, "VOut", hmax)
+            gmsh.model.mesh.field.setNumber(btag, "Thickness", _growth_distance(size, hmax))
+            self.mesh_fields.append(btag)
+            n_refined += 1
+        self.report["gap_curves"] = n_refined
+
+    def _configure_edge_size(self) -> None:
+        """Refine the boundary curves of all conducting sheets (see set_edge_refinement)."""
+        if self.max_size is None:
+            return
+        hmax = self.max_size * self._scale
+        size = self.edge_refinement * hmax
+        curves = set()
+        for obj in self.objects:
+            if obj.dim == 2 and getattr(obj, "_exists", True) and self._is_conductor(obj.material):
+                curves.update(abs(int(c[1])) for c in gmsh.model.getBoundary(obj.dimtags, combined=False, oriented=False))
+        if curves:
+            self._add_distance_spec("curves", sorted(curves), size, hmax, size, _growth_distance(size, hmax))
+        self.report["edge_curves"] = len(curves)
+
 
     def _fix_curved_boundary_meshing(self) -> None:
         """Fix the meshing on curved boundaries by setting a finer mesh on edges"""
@@ -434,28 +776,11 @@ class Mesher:
             dimtags, combined=False, oriented=False, recursive=False
         )
 
-        disttag = gmsh.model.mesh.field.add("Distance")
+        tags = [abs(int(n[1])) for n in nodes]
         if boundary.dim == 2:
-            gmsh.model.mesh.field.setNumbers(
-                disttag, "CurvesList", [n[1] for n in nodes]
-            )
+            self._add_distance_spec("curves", tags, size, max_size, size, growth_distance)
         if boundary.dim == 3:
-            gmsh.model.mesh.field.setNumbers(
-                disttag, "SurfacesList", [n[1] for n in nodes]
-            )
-        if boundary.dim == 2:
-            gmsh.model.mesh.field.setNumber(disttag, "Sampling", _curve_sampling([n[1] for n in nodes], size))
-        else:
-            gmsh.model.mesh.field.setNumber(disttag, "Sampling", 100)
-
-        thtag = gmsh.model.mesh.field.add("Threshold")
-        gmsh.model.mesh.field.setNumber(thtag, "InField", disttag)
-        gmsh.model.mesh.field.setNumber(thtag, "SizeMin", size)
-        gmsh.model.mesh.field.setNumber(thtag, "SizeMax", max_size)
-        gmsh.model.mesh.field.setNumber(thtag, "DistMin", size)
-        gmsh.model.mesh.field.setNumber(thtag, "DistMax", growth_distance)
-
-        self.mesh_fields.append(thtag)
+            self._add_distance_spec("surfaces", tags, size, max_size, size, growth_distance)
 
     def set_trace_refinement(
         self,
@@ -551,23 +876,7 @@ class Mesher:
                 continue
             growth_distance = (growth_rate * max_size - size) / (growth_rate - 1)
 
-            disttag = gmsh.model.mesh.field.add("Distance")
-            gmsh.model.mesh.field.setNumbers(
-                disttag,
-                "CurvesList",
-                [
-                    edge_tag,
-                ],
-            )
-            gmsh.model.mesh.field.setNumber(disttag, "Sampling", _curve_sampling([edge_tag], size))
-
-            thtag = gmsh.model.mesh.field.add("Threshold")
-            gmsh.model.mesh.field.setNumber(thtag, "InField", disttag)
-            gmsh.model.mesh.field.setNumber(thtag, "SizeMin", size)
-            gmsh.model.mesh.field.setNumber(thtag, "SizeMax", max_size)
-            gmsh.model.mesh.field.setNumber(thtag, "DistMin", size / 2)
-            gmsh.model.mesh.field.setNumber(thtag, "DistMax", growth_distance)
-            self.mesh_fields.append(thtag)
+            self._add_distance_spec("curves", [edge_tag], size, max_size, size / 2, growth_distance)
 
     def set_domain_size(self, obj: GeoObject | Selection, size: float):
         """Manually set the maximum element size inside a domain
@@ -667,31 +976,9 @@ class Mesher:
         #     #self.size_definitions.append((node, size))
         # gmsh.model.mesh.setSizeFromBoundary(dimtag[0], dimtag[1], 0)
 
-        tag = gmsh.model.mesh.field.add("Distance")
-
-        # gmsh.model.mesh.field.setNumbers(1, "PointsList", [5])
-        gmsh.model.mesh.field.setNumbers(tag, "CurvesList", [n[1] for n in nodes])
-        gmsh.model.mesh.field.setNumber(tag, "Sampling", _curve_sampling([n[1] for n in nodes], size))
-
-        # We then define a `Threshold' field, which uses the return value of the
-        # `Distance' field 1 in order to define a simple change in element size
-        # depending on the computed distances
-        #
-        # SizeMax -                     /------------------
-        #                              /
-        #                             /
-        #                            /
-        # SizeMin -o----------------/
-        #          |                |    |
-        #        Point         DistMin  DistMax
-        thtag = gmsh.model.mesh.field.add("Threshold")
-        gmsh.model.mesh.field.setNumber(thtag, "InField", tag)
-        gmsh.model.mesh.field.setNumber(thtag, "SizeMin", size)
-        gmsh.model.mesh.field.setNumber(thtag, "SizeMax", 100)
-        gmsh.model.mesh.field.setNumber(thtag, "DistMin", 0.2 * size)
-        gmsh.model.mesh.field.setNumber(thtag, "DistMax", 5 * size)
-
-        self.mesh_fields.append(thtag)
+        # [Written by Claude] Queued, merged with other distance refinements at mesh time.
+        # SizeMin at the edges up to 0.2 size away, growing to 100 (no limit) at 5 size away.
+        self._add_distance_spec("curves", [abs(int(n[1])) for n in nodes], size, 100, 0.2 * size, 5 * size)
 
         for dimtag in dimtags:
             gmsh.model.mesh.setSizeFromBoundary(dimtag[0], dimtag[1], 0)

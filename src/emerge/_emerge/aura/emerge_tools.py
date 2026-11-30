@@ -318,6 +318,56 @@ def estimate_growth(error: np.ndarray, theta: float = 0.5, order: float = 2.0) -
     return float(np.sum(factors) / e.size - 1.0)
 
 
+def bulk_growth(error: np.ndarray, theta: float = 0.6, tets_per_mark: float = 1.5) -> float:
+    """Growth from Dörfler (bulk) marking: the smallest set of tets that holds a fraction theta of the total
+    squared error is refined. A localised error (a hot spot) gives a small growth, an error spread over the whole
+    domain a large one.
+
+    Args:
+        error: (n_tets,) indicator.
+        theta: Fraction of the total squared error to mark.
+        tets_per_mark: New tets per marked tet (a bisection adds one, longest edge propagation adds more).
+    """
+    e2 = np.sort(np.asarray(error, dtype=np.float64) ** 2)[::-1]
+    total = e2.sum()
+    if not np.isfinite(total) or total <= 0:
+        return 0.0
+    m = int(np.searchsorted(np.cumsum(e2), theta * total) + 1)
+    return float(tets_per_mark * m / e2.size)
+
+
+def predict_growth(history: list[tuple[int, int, float]], convergence: float, safety: float = 0.7,
+                   p_default: float = 1.0, p_limits: tuple[float, float] = (0.3, 3.0)) -> tuple[float, float] | None:
+    """Predict the growth that brings the next |ΔS| below the convergence limit, from the convergence history.
+
+    The change ΔS_k between the solutions on meshes k-1 and k estimates the error of mesh k-1, and the error is
+    modelled as C·N^-p (N tets). p is fitted to the history (least squares over the last three points) or p_default
+    with a single point. The current mesh must then grow to N* = (C / (safety·convergence))^(1/p).
+
+    Args:
+        history: (n_tets of mesh k-1, n_tets of mesh k, ΔS_k) per completed pass pair, oldest first.
+        convergence: The |ΔS| limit.
+        safety: Aim for safety·convergence.
+
+    Returns:
+        (growth, p) for the current (last) mesh, or None without history.
+    """
+    pts = [(n0, d) for n0, _, d in history if d > 0 and n0 > 0]
+    if not pts:
+        return None
+    if len(pts) >= 2:
+        x = np.log([n for n, _ in pts[-3:]])
+        y = np.log([d for _, d in pts[-3:]])
+        slope = np.polyfit(x, y, 1)[0] if np.ptp(x) > 0 else -p_default
+        p = float(np.clip(-slope, *p_limits))
+    else:
+        p = p_default
+    n_prev, d_last = pts[-1]
+    n_cur = history[-1][1]
+    n_target = n_prev * (d_last / (safety * convergence)) ** (1 / p)
+    return float(n_target / n_cur - 1.0), p
+
+
 def growth_for_pass(
     growth: GrowthSpec,
     step: int,
@@ -374,6 +424,7 @@ def refine_mesh_step(
     strip_max_growth: float = 2.0,
     strip_gated: bool = True,
     periodic: Periodic | None = None,
+    locked_faces: Sequence[int] | None = None,
 ) -> tuple[Any, dict]:
     """Refine an EMerge ``Mesh3D`` once and return the new mesh plus a report.
 
@@ -388,6 +439,7 @@ def refine_mesh_step(
         strip_ratio, strip_max_growth, strip_gated: Narrow-strip regularisation, see
             :func:`emerge._emerge.aura.refine`.
         periodic: Periodic boundaries as ``[(face1_tags, face2_tags, dv), ...]``.
+        locked_faces: Face tags the improvement step leaves untouched (see :func:`emerge._emerge.aura.refine`).
 
     Returns:
         (new_mesh, report): the refined ``Mesh3D`` and a dict with ``n_tets_before``,
@@ -409,6 +461,7 @@ def refine_mesh_step(
         strip_ratio=strip_ratio,
         strip_max_growth=strip_max_growth,
         strip_gated=strip_gated,
+        locked_face_tags=locked_faces,
     )
     q_after = quality(result.nodes, result.tets)
     new = refine_mesh3d(mesh, result)

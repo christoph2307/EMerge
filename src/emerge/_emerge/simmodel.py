@@ -42,6 +42,11 @@ import gmsh  # type: ignore
 import os
 import inspect
 import time
+
+# [Written by Claude] The ModalPort attributes cleared by ModalPort.reset (mode data), restored when the port face
+# mesh is unchanged by an AMR pass.
+_PORT_MODE_STATE = ("available_modes", "initialized", "_scalable", "_k0_ref", "_tracks", "_track_quality",
+                    "_last_k0", "_homogeneous", "_ermur", "_ermur_max")
 from pathlib import Path
 import joblib
 from pickle import PicklingError
@@ -1423,8 +1428,13 @@ class Simulation:
         minimum_steps: int = 1,
         frequency: float | list[float] | None = None,
         show_mesh: bool = False,
-        growth: float | str | list[float] | Callable[[int, dict], float] = 0.3,
-        growth_limits: tuple[float, float] = (0.1, 1.0),
+        growth: float | str | list[float] | Callable[[int, dict], float] = "predict",
+        growth_limits: tuple[float, float] = (0.1, 1.5),
+        indicator: str = "goal",
+        targets: list[tuple[int, int]] | None = None,
+        bulk_theta: float = 0.6,
+        port_tolerance: float | None = 1e-3,
+        reuse_port_modes: bool = True,
         max_depth: int = 6,
         lepp_ratio: float = 0.7,
         improve_sweeps: int = 3,
@@ -1458,8 +1468,21 @@ class Simulation:
             minimum_steps: The minimum number of refinement steps.
             frequency: The convergence frequency/frequencies. Defaults to the highest simulation frequency.
             show_mesh: Show the mesh in between solves.
-            growth: Relative increase of tets per pass: float, per-pass list, "auto" or f(step, info).
+            growth: Relative increase of tets per pass: "predict" (default), a float, a per-pass list, "auto",
+                "bulk" or f(step, info). "predict" fits the |ΔS| history to C·N^-p and grows the mesh to the size
+                that is predicted to converge (from the second pass on, before that "bulk"). "bulk" refines the
+                smallest set of tets that holds bulk_theta of the squared error (Dörfler marking). "auto" assumes
+                the error is equidistributed with the given order.
             growth_limits: (min, max) clamp on the growth per pass.
+            indicator: "goal" (default) weighs the error of every port solution by the error of the adjoint (the
+                other port solutions), for the S-parameters. "max" refines where any port solution has error.
+            targets: Port pairs (i, j) of the S-parameters that matter for "goal", e.g. [(2, 1)]. None: all.
+            bulk_theta: Fraction of the squared error marked by "bulk" growth.
+            port_tolerance: Relative change of the propagation constant of every ModalPort/WavePort mode between
+                passes above which the port has not converged: the pass does not count as converged and the tets
+                at the port face are refined. None switches the check off.
+            reuse_port_modes: Keep the modes of a port whose face mesh a refinement pass did not change, instead
+                of solving them again.
             max_depth: Maximum number of bisections per pass of a selected tetrahedron.
             lepp_ratio: Locality of refinement propagation (1.0 = strict longest edge propagation).
             improve_sweeps: Flip + smoothing sweeps after each refinement (0 disables).
@@ -1481,8 +1504,10 @@ class Simulation:
 
         from .aura import BrepSnapshot
         from .aura.brep import snapshot_gmsh
-        from .aura.emerge_tools import estimate_growth, growth_for_pass, refine_mesh_step
-        from .physics.microwave.adaptive_mesh import compute_convergence
+        from .aura.emerge_tools import bulk_growth, estimate_growth, growth_for_pass, predict_growth, refine_mesh_step
+        from .physics.microwave.adaptive_mesh import combine_indicators, compute_convergence, compute_error_per_excitation
+        from .physics.microwave.bcs.port_bcs import ModalPort
+        from .attributes import VoidAttribute
 
         max_freq = np.max(self.mw.frequencies)
         sim_freqs = frequency if frequency is not None else [max_freq]
@@ -1522,6 +1547,12 @@ class Simulation:
             )
 
         S_matrices: list[list[np.ndarray]] = []
+        # [Written by Claude] Convergence history (tets of the previous mesh, tets of this mesh, max |ΔS|), the port
+        # propagation constants of the previous pass and a per pass report (self.amr_report).
+        history: list[tuple[int, int, float]] = []
+        n_tets_passes: list[int] = []
+        prev_betas: dict | None = None
+        self.amr_report: list[dict] = []
         logger.info(f"Initial mesh has {self.mesh.n_tets} tetrahedra")
         passed = 0
         last_convergence: float | None = None
@@ -1531,12 +1562,38 @@ class Simulation:
         for step in range(1, max_steps + 1):
             self.data.sim.new(iter_step=step)
 
-            fields, Smats = [], []
+            t_pass = time.perf_counter()
+            fields, Smats, betas = [], [], {}
             for sf in sim_freqs:
                 data, solve_ids = self.mw._run_adaptive_mesh(step, sf, nthreads=nthreads)
                 fields.append(data.field[-1])
                 Smats.append(data.scalar[-1].Sp)
+                k0 = 2 * np.pi * sf / 299792458
+                for port in self.mw.bc.oftype(ModalPort):
+                    try:
+                        betas[(port.port_number, sf)] = np.array([m.beta for m in port.get_modes(k0)], dtype=complex)
+                    except Exception:
+                        pass
             S_matrices.append(Smats)
+            n_tets_passes.append(self.mesh.n_tets)
+            pass_info = dict(step=step, n_tets=self.mesh.n_tets, t_solve=time.perf_counter() - t_pass)
+            self.amr_report.append(pass_info)
+
+            # [Written by Claude] Port convergence: the propagation constants of the port modes must settle too.
+            unconverged_ports: list[ModalPort] = []
+            if port_tolerance is not None and prev_betas is not None:
+                worst = 0.0
+                for port in self.mw.bc.oftype(ModalPort):
+                    for sf in sim_freqs:
+                        b0, b1 = prev_betas.get((port.port_number, sf)), betas.get((port.port_number, sf))
+                        if b0 is None or b1 is None or len(b0) != len(b1) or len(b1) == 0:
+                            continue
+                        rel = float(np.max(np.abs(b1 - b0) / np.maximum(np.abs(b0), 1e-30)))
+                        worst = max(worst, rel)
+                        if rel > port_tolerance and port not in unconverged_ports:
+                            unconverged_ports.append(port)
+                pass_info["port_beta_change"] = worst
+            prev_betas = betas
 
             # -------------------------------------------------------------------
             # Convergence check
@@ -1553,7 +1610,15 @@ class Simulation:
                     f"Pass {step}: Convergence = {max_complx:.3f}, Mag = {max_mag:.3f}, Phase = {max_phase:.1f} deg"
                 )
                 last_convergence = max_complx
-                if max_complx <= convergence and max_phase < phase_convergence and max_mag < magnitude_convergence:
+                history.append((n_tets_passes[-2], n_tets_passes[-1], max_complx))
+                pass_info["dS"] = max_complx
+                if unconverged_ports:
+                    logger.info(
+                        f"Pass {step}: port(s) {[p.port_number for p in unconverged_ports]} not converged "
+                        f"(propagation constant changed {pass_info['port_beta_change']:.1e} > {port_tolerance:.0e})"
+                    )
+                if (max_complx <= convergence and max_phase < phase_convergence and max_mag < magnitude_convergence
+                        and not unconverged_ports):
                     logger.info(f"Pass {step}: Mesh refinement passed!")
                     passed += 1
                 else:
@@ -1574,20 +1639,59 @@ class Simulation:
             t_est = time.perf_counter()
             errors = np.empty((self.mesh.n_tets, NF), dtype=np.float64)
             for i in range(NF):
-                errors[:, i], _ = fields[i]._solution_quality(solve_ids)
+                keys, per_exc = compute_error_per_excitation(fields[i], solve_ids)
+                errors[:, i] = combine_indicators(per_exc, keys, indicator, targets)
             error_current = np.max(errors, axis=1)
+
+            # [Written by Claude] Situational awareness: no refinement inside conductors that are surface impedances
+            # or inside void volumes (their field is not part of the solution), and the faces of ports that have not
+            # converged are refined at the level of the top 10 % of the error.
+            for geo in self.state.all3d:
+                cond = np.real(getattr(geo.material.cond, "value", 0.0))
+                if cond > self.mw.assembler.settings.mw_3d_surfimplim or geo.properties.get(VoidAttribute):
+                    ids = self.mesh.get_tetrahedra(geo.tags)
+                    if ids.size:
+                        error_current[ids.astype(np.int64)] = 0.0
+            if unconverged_ports:
+                level = float(np.quantile(error_current, 0.9))
+                for port in unconverged_ports:
+                    tris = self.mesh.get_triangles(port.tags).astype(np.int64)
+                    tets = self.mesh.tri_to_tet[:, tris].ravel()
+                    tets = tets[(tets >= 0) & (tets < self.mesh.n_tets)]
+                    error_current[tets] = np.maximum(error_current[tets], level)
             logger.info(f"Pass {step}: error estimate done in {time.perf_counter() - t_est:.2f} s")
+            pass_info["t_estimate"] = time.perf_counter() - t_est
 
             info = dict(
                 n_tets=self.mesh.n_tets,
                 error=error_current,
                 convergence=last_convergence,
                 auto=estimate_growth(error_current, theta, order),
+                bulk=bulk_growth(error_current, bulk_theta),
             )
-            g = growth_for_pass(growth, step, info, theta, order, growth_limits)
+            if growth == "predict":
+                pred = predict_growth(history, convergence)
+                if pred is None:
+                    g_raw, how = info["bulk"], "bulk"
+                else:
+                    g_raw, how = pred[0], f"predicted, p={pred[1]:.2f}"
+                g = float(np.clip(g_raw, *growth_limits))
+                logger.info(f"Pass {step}: growth {g:.0%} ({how}, unclamped {g_raw:.0%})")
+            elif growth == "bulk":
+                g = float(np.clip(info["bulk"], *growth_limits))
+            else:
+                g = growth_for_pass(growth, step, info, theta, order, growth_limits)
+            pass_info["growth"] = g
 
             logger.info(f"Pass {step}: refining the mesh (local refinement, target growth {g:.0%})...")
             t_ref = time.perf_counter()
+            # [Written by Claude] Port modes are self-contained (their field functions keep their own copy of the
+            # port face mesh), so a port face that the refinement leaves untouched keeps its modes for the next pass.
+            port_state = {}
+            if reuse_port_modes:
+                for port in self.mw.bc.oftype(ModalPort):
+                    port_state[id(port)] = (self._port_face_signature(port),
+                                            {k: port.__dict__[k] for k in _PORT_MODE_STATE if k in port.__dict__})
             new_mesh, report = refine_mesh_step(
                 self.mesh,
                 error_current,
@@ -1603,9 +1707,18 @@ class Simulation:
                 strip_max_growth=strip_max_growth,
                 strip_gated=True,
                 periodic=periodic,
+                locked_faces=[t for p in self.mw.bc.oftype(ModalPort) for t in p.tags],
             )
             self._install_refined_mesh(new_mesh)
+            n_reused = 0
+            for port in self.mw.bc.oftype(ModalPort):
+                saved = port_state.get(id(port))
+                if saved is not None and saved[0] == self._port_face_signature(port):
+                    port.__dict__.update(saved[1])
+                    n_reused += 1
+            pass_info["ports_reused"] = n_reused
             logger.info(f"Pass {step}: mesh refinement done in {time.perf_counter() - t_ref:.2f} s")
+            pass_info["t_refine"] = time.perf_counter() - t_ref
 
             logger.info(
                 f"    Pass {step}: New mesh has {report['n_tets']} tetrahedra "
@@ -1636,6 +1749,17 @@ class Simulation:
         old = self.state.reload()
         self.state.store_geometry_data()
         return old
+
+    # [Written by Claude]
+    def _port_face_signature(self, port) -> bytes:
+        """A hash of the triangles of a port face by vertex coordinates, independent of the mesh numbering."""
+        import hashlib
+
+        tris = self.mesh.get_triangles(port.tags).astype(np.int64)
+        xyz = np.round(self.mesh.nodes[:, self.mesh.tris[:, tris]], 12)  # (3 coords, 3 vertices, ntri)
+        xyz = xyz.transpose(2, 1, 0)  # (ntri, 3 vertices, 3 coords)
+        keys = sorted(tuple(sorted(map(tuple, t.tolist()))) for t in xyz)
+        return hashlib.sha1(repr(keys).encode()).digest()
 
     # [Written by Claude]
     def _install_refined_mesh(self, mesh: Mesh3D) -> None:

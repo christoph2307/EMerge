@@ -449,9 +449,9 @@ class Microwave3D(GenericPhysics3D):
 
         self.dofset: DoFSet = ElementSpace.SECOND_MIXED_VOLAKIS.get_set()
 
-        self.resolution: float = (
-            0.33  # Resolution of the mesh as the fraction of the wavelength
-        )
+        # [Written by Claude] Resolution of the initial mesh as a fraction of the wavelength. None picks the default
+        # for the element order (see the resolution property).
+        self._resolution: float | None = None
 
         self.mesher: Mesher = mesher  # A reference to the Mesher object
         self._state: SimState = state  # A reference to the Simulation stat object
@@ -588,10 +588,12 @@ class Microwave3D(GenericPhysics3D):
         """
         if dof_set is not None:
             self.dofset = dof_set
+            self._update_mesher_sizes()
             return
         
         if elementspace is not None:
             self.dofset = elementspace.get_set()
+            self._update_mesher_sizes()
             return
 
         if element_order == 1:
@@ -604,6 +606,7 @@ class Microwave3D(GenericPhysics3D):
                 self.dofset = ElementSpace.SECOND_COMPLETE_VOLAKIS.get_set()
             else:
                 self.dofset = ElementSpace.SECOND_MIXED_VOLAKIS.get_set()
+        self._update_mesher_sizes()
 
     def set_frequency(self, frequency: float | list[float] | np.ndarray) -> None:
         """Define the frequencies for the frequency sweep
@@ -617,12 +620,7 @@ class Microwave3D(GenericPhysics3D):
         else:
             self.frequencies = [frequency]
 
-        self.mesher.max_size = self.resolution * 299792458 / max(self.frequencies)
-        self.mesher.min_size = 0.1 * self.mesher.max_size
-
-        logger.debug(
-            f"Setting global mesh size range to: {self.mesher.min_size * 1000:.3f}mm - {self.mesher.max_size * 1000:.3f}mm"
-        )
+        self._update_mesher_sizes()
 
     set_frequencies = set_frequency
 
@@ -636,22 +634,64 @@ class Microwave3D(GenericPhysics3D):
         """
         self.set_frequency(np.linspace(fmin, fmax, Npoints))
 
-    def set_resolution(self, resolution: float) -> None:
+    # [Written by Claude] Default initial mesh resolution per element order (fraction of the wavelength in the
+    # material). The second order elements (20 or 30 DoF per tet) resolve a wavelength with fewer elements than the
+    # first order ones; adaptive mesh refinement adds elements only where the error estimate asks for them.
+    _DEFAULT_RESOLUTION = {1: 0.33, 2: 0.5}
+    # Largest resolution accepted per element order (larger values are capped) and the one above which a
+    # warning is given.
+    _RESOLUTION_LIMITS = {1: (0.5, 0.334), 2: (0.8, 0.67)}
+
+    @property
+    def element_order(self) -> int:
+        """The polynomial order of the basis functions: 2 if the basis has face DoFs, else 1."""
+        return 2 if self.dofset.set3d.n_face_dofs_tot > 0 else 1
+
+    @property
+    def resolution(self) -> float:
+        """The initial mesh size as a fraction of the wavelength in each material. Unless set with set_resolution,
+        it depends on the element order: 0.33 for first order and 0.5 for second order elements."""
+        if self._resolution is not None:
+            return self._resolution
+        return self._DEFAULT_RESOLUTION[self.element_order]
+
+    @resolution.setter
+    def resolution(self, value: float | None) -> None:
+        self._resolution = value
+        self._update_mesher_sizes()
+
+    def _update_mesher_sizes(self) -> None:
+        """Sets the wavelength based size range of the mesher from the current resolution and frequencies."""
+        if not self.frequencies:
+            return
+        wavelength = 299792458 / max(self.frequencies)
+        self.mesher.wavelength = wavelength
+        self.mesher.max_size = self.resolution * wavelength
+        self.mesher.min_size = 0.1 * self.mesher.max_size
+        logger.debug(
+            f"Setting global mesh size range to: {self.mesher.min_size * 1000:.3f}mm - {self.mesher.max_size * 1000:.3f}mm"
+        )
+
+    def set_resolution(self, resolution: float | None) -> None:
         """Define the simulation resolution as the fraction of the wavelength.
 
-        To define the wavelength as ¼λ, call .set_resolution(0.25)
+        To define the wavelength as ¼λ, call .set_resolution(0.25). None restores the default of the element
+        order (0.33 for first order, 0.5 for second order elements).
 
         Args:
-            resolution (float): The desired wavelength fraction.
+            resolution (float | None): The desired wavelength fraction.
 
         """
-        if resolution > 0.5:
-            logger.warning(
-                "Resolutions greater than 0.5 cannot yield accurate results, capping resolution to 0.4"
-            )
-            resolution = 0.4
-        elif resolution > 0.334:
-            logger.warning("A resolution greater than 0.33 may cause accuracy issues.")
+        if resolution is not None:
+            cap, warn = self._RESOLUTION_LIMITS[self.element_order]
+            if resolution > cap:
+                logger.warning(
+                    f"Resolutions greater than {cap} cannot yield accurate results with order {self.element_order} "
+                    f"elements, capping resolution to {cap}"
+                )
+                resolution = cap
+            elif resolution > warn:
+                logger.warning(f"A resolution greater than {warn} may cause accuracy issues.")
 
         self.resolution = resolution
         logger.trace(f"Resolution set to {self.resolution}")
@@ -1861,13 +1901,14 @@ class Microwave3D(GenericPhysics3D):
         # Modal ports may only be connected to one tetrahedron so we can safely assume that the only
         # Assigned tet index is in array index 0.
 
-        for itri in range(self.mesh.n_tris):
-            itet = self.mesh.tri_to_tet[0, itri]
-            if void[itet] == 1:
-                itet = self.mesh.tri_to_tet[1, itri]
-            er[:, :, itri] = ertet[:, :, itet]
-            ur[:, :, itri] = urtet[:, :, itet]
-            cond[itri] = condtet[0, 0, itet]
+        # [Written by Claude] Vectorised: the per-triangle Python loop took ~80 ms per call on a 20k tet mesh.
+        # Same rule as before: the first adjacent tet, or the second one if the first is void.
+        itet = np.array(self.mesh.tri_to_tet[0], dtype=np.int64)
+        swap = void[itet] == 1
+        itet[swap] = self.mesh.tri_to_tet[1][swap]
+        er = ertet[:, :, itet]
+        ur = urtet[:, :, itet]
+        cond = condtet[0, 0, itet].copy()
         return er, ur, cond, void
 
     def modal_analysis(

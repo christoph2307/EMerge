@@ -117,7 +117,7 @@ fn params7(a: &PyReadonlyArray2<f64>) -> Vec<[f64; 7]> {
     curve_tags, curve_kind, curve_params, poly_owner, poly_pts,
     growth, child_factor, max_depth, min_projected_volume, lepp_ratio,
     improve_sweeps, flip_quality, smooth_iters, improve_layers, improve_global,
-    strip_ratio, strip_max_growth, strip_gated
+    strip_ratio, strip_max_growth, strip_gated, locked_face_tags
 ))]
 fn refine<'py>(
     py: Python<'py>,
@@ -154,7 +154,11 @@ fn refine<'py>(
     strip_ratio: f64,
     strip_max_growth: f64,
     strip_gated: bool,
+    locked_face_tags: PyReadonlyArray1<'py, i32>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    // [Written by Claude] Nodes on these faces are not moved or flipped by the improvement step (e.g. port faces,
+    // so an AMR pass that does not refine a port face leaves its triangulation and port modes unchanged).
+    let locked_tags: HashSet<i32> = locked_face_tags.as_slice()?.iter().copied().collect();
     let nodes = rows3(&nodes)?;
     let tets = rows_u32::<4>(&tets)?;
     let tets_len = tets.len();
@@ -244,6 +248,16 @@ fn refine<'py>(
             .collect();
         let mut imp = Improver::new(&mut out.nodes, tets, region, root, active, &face_list, &curve_set, iparams);
         imp.lock_nodes(&periodic_nodes);
+        if !locked_tags.is_empty() {
+            let face_nodes: Vec<u32> = out
+                .face_tris
+                .iter()
+                .zip(out.face_tri_tags.iter())
+                .filter(|(_, t)| locked_tags.contains(t))
+                .flat_map(|(f, _)| f.iter().copied())
+                .collect();
+            imp.lock_nodes(&face_nodes);
+        }
         imp.set_planar_tags(&planar);
         imp.run();
         let istats = imp.stats.clone();
