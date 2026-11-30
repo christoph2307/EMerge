@@ -1429,7 +1429,7 @@ class Simulation:
         frequency: float | list[float] | None = None,
         show_mesh: bool = False,
         growth: float | str | list[float] | Callable[[int, dict], float] = "predict",
-        growth_limits: tuple[float, float] = (0.1, 1.5),
+        growth_limits: tuple[float, float] = (0.1, 1.0),
         indicator: str = "goal",
         targets: list[tuple[int, int]] | None = None,
         bulk_theta: float = 0.6,
@@ -1672,7 +1672,7 @@ class Simulation:
             if growth == "predict":
                 pred = predict_growth(history, convergence)
                 if pred is None:
-                    g_raw, how = info["bulk"], "bulk"
+                    g_raw, how = info["bulk"], "bulk (no usable convergence history)"
                 else:
                     g_raw, how = pred[0], f"predicted, p={pred[1]:.2f}"
                 g = float(np.clip(g_raw, *growth_limits))
@@ -1681,6 +1681,14 @@ class Simulation:
                 g = float(np.clip(info["bulk"], *growth_limits))
             else:
                 g = growth_for_pass(growth, step, info, theta, order, growth_limits)
+            # [Written by Claude] Never plan a mesh beyond max_tets (it used to be checked only after refining).
+            if self.mesh.n_tets * (1 + g) > max_tets:
+                g_cap = max_tets / self.mesh.n_tets - 1
+                if g_cap < growth_limits[0]:
+                    logger.warning(f"Stopping refinement: another pass would exceed max_tets={max_tets}")
+                    break
+                logger.info(f"Pass {step}: growth capped at {g_cap:.0%} by max_tets={max_tets}")
+                g = g_cap
             pass_info["growth"] = g
 
             logger.info(f"Pass {step}: refining the mesh (local refinement, target growth {g:.0%})...")

@@ -154,10 +154,9 @@ class Mesher:
         # [Written by Claude] Situational awareness of the initial mesh (see set_curvature_meshing,
         # set_conductor_meshing, set_gap_refinement and set_edge_refinement).
         self.wavelength: float | None = None  # free space wavelength at the highest frequency (physical meters)
-        self.curvature_mode: str = "deviation"  # "deviation" (sag based) or "segments" (gmsh: N per 2π)
+        self.curvature_mode: str = "segments"  # "segments" (gmsh: N per 2π) or "deviation" (sag based, opt-in)
         self.curvature_min_segments: float = 6.0
         self.curvature_deviation: float | None = None  # physical meters, None: wavelength / 400
-        self.coarse_conductors: bool = True
         self.conductor_threshold: float = 1e4  # S/m, above it a volume is a surface impedance (not solved inside)
         self.skin_depth_factor: float = 1.0
         self.gap_refinement: bool = False
@@ -405,18 +404,10 @@ class Mesher:
             for dimtag in obj.dimtags:
                 size_mapping[dimtag] = size
 
-            # [Written by Claude] Conductors above conductor_threshold are surface impedances: the field inside them
-            # is not needed, so their interior is meshed at the free space wavelength size (the boundary keeps the
-            # sizes of its neighbours). Below the threshold the field is solved inside, and the boundary layer is
-            # refined to the skin depth where that is smaller than the wavelength size.
+            # [Written by Claude] Below conductor_threshold the field is solved inside a conducting volume: its
+            # boundary layer is refined to the skin depth where that is smaller than the wavelength size.
             cond = _conductivity(obj.material)
-            if self.coarse_conductors and cond > self.conductor_threshold and not obj._unset_constraints:
-                coarse = self.max_size * self._scale if self.max_size is not None else size
-                if self.global_max_size is not None:
-                    coarse = min(coarse, self.global_max_size * self._scale)
-                self._set_size_in_domain(list(obj.tags), max(coarse, size), set_max=True)
-                self.report.setdefault("coarse_conductors", []).append(list(obj.tags))
-            elif 0 < cond <= self.conductor_threshold and self.wavelength is not None:
+            if 0 < cond <= self.conductor_threshold and self.wavelength is not None:
                 omega = 2 * np.pi * 299792458 / self.wavelength
                 urmax = _relative_permeability(obj.material)
                 delta = np.sqrt(2 / (omega * 4e-7 * np.pi * urmax * cond)) * self._scale
@@ -473,23 +464,24 @@ class Mesher:
 
     def set_curvature_meshing(
         self,
-        mode: str = "deviation",
+        mode: str = "segments",
         segments: float = 10.0,
         min_segments: float = 6.0,
         deviation: float | None = None,
     ) -> None:
         """How curved curves and faces are meshed.
 
-        "segments" is the gmsh rule: segments elements per 2π of curvature, whatever the radius. Small radii
-        (fillets, via barrels, pins) then get very small elements that have nothing to do with the wavelength.
+        "segments" (default) is the gmsh rule: segments elements per 2π of curvature, whatever the radius. Small
+        radii (fillets, via barrels, pins) then get very small elements that have nothing to do with the wavelength.
 
-        "deviation" (default) bounds the chord deviation (sag) instead, as AEDT's surface approximation does: the
-        size h = √(8·R·δ) for a radius R and a deviation δ, but never finer than the "segments" rule and never
-        coarser than min_segments per 2π. Large radii are meshed as before, small ones more coarsely. Adaptive mesh
-        refinement projects new nodes onto the exact geometry, so curved faces that matter are refined later.
+        "deviation" bounds the chord deviation (sag) instead, as AEDT's surface approximation does: the size
+        h = √(8·R·δ) for a radius R and a deviation δ, but never finer than the "segments" rule and never coarser
+        than min_segments per 2π. Large radii are meshed as before, small ones more coarsely. Fewer tetrahedra, but
+        the faceting error is invisible to the error estimate of adaptive refinement: on a waveguide with a thin
+        copper rod it left an S-parameter error that refinement did not remove, so it is not the default.
 
         Args:
-            mode (str): "deviation" or "segments". Defaults to "deviation".
+            mode (str): "segments" or "deviation". Defaults to "segments".
             segments (float): Elements per 2π of curvature (the finest curvature sizing). Defaults to 10.
             min_segments (float): The fewest elements per 2π of curvature. Defaults to 6.
             deviation (float | None): The chord deviation in meters. None uses wavelength / 400.
@@ -501,20 +493,17 @@ class Mesher:
         self.curvature_min_segments = min_segments
         self.curvature_deviation = deviation
 
-    def set_conductor_meshing(self, coarse: bool = True, threshold: float = 1e4, skin_depth_factor: float = 1.0) -> None:
-        """How conducting volumes are meshed.
+    def set_conductor_meshing(self, threshold: float = 1e4, skin_depth_factor: float = 1.0) -> None:
+        """Skin depth refinement of lossy volumes.
 
-        Volumes with a conductivity above threshold are modelled by a surface impedance, so the field inside them is
-        not needed: with coarse=True their interior is meshed at the free space wavelength size. Below the threshold
-        the field is solved inside the volume, and the mesh at its boundary is refined to skin_depth_factor skin
+        Volumes with a conductivity above threshold are modelled by a surface impedance (not solved inside). Below
+        it the field is solved inside the volume, and the mesh at its boundary is refined to skin_depth_factor skin
         depths where that is finer than the wavelength size (at most 10 times finer).
 
         Args:
-            coarse (bool): Coarse interior of good conductors. Defaults to True.
             threshold (float): The conductivity (S/m) above which a volume is a surface impedance. Defaults to 1e4.
             skin_depth_factor (float): The element size at the boundary of a lossy volume in skin depths.
         """
-        self.coarse_conductors = coarse
         self.conductor_threshold = threshold
         self.skin_depth_factor = skin_depth_factor
 

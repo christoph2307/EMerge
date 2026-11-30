@@ -635,9 +635,9 @@ class Microwave3D(GenericPhysics3D):
         self.set_frequency(np.linspace(fmin, fmax, Npoints))
 
     # [Written by Claude] Default initial mesh resolution per element order (fraction of the wavelength in the
-    # material). The second order elements (20 or 30 DoF per tet) resolve a wavelength with fewer elements than the
-    # first order ones; adaptive mesh refinement adds elements only where the error estimate asks for them.
-    _DEFAULT_RESOLUTION = {1: 0.33, 2: 0.5}
+    # material). 0.5 for second order elements was benchmarked and rejected: the coarser start cost accuracy that
+    # adaptive refinement did not recover on a waveguide post (and it is too coarse without adaptive refinement).
+    _DEFAULT_RESOLUTION = {1: 0.33, 2: 0.33}
     # Largest resolution accepted per element order (larger values are capped) and the one above which a
     # warning is given.
     _RESOLUTION_LIMITS = {1: (0.5, 0.334), 2: (0.8, 0.67)}
@@ -649,8 +649,8 @@ class Microwave3D(GenericPhysics3D):
 
     @property
     def resolution(self) -> float:
-        """The initial mesh size as a fraction of the wavelength in each material. Unless set with set_resolution,
-        it depends on the element order: 0.33 for first order and 0.5 for second order elements."""
+        """The initial mesh size as a fraction of the wavelength in each material (0.33 unless set with
+        set_resolution)."""
         if self._resolution is not None:
             return self._resolution
         return self._DEFAULT_RESOLUTION[self.element_order]
@@ -675,8 +675,8 @@ class Microwave3D(GenericPhysics3D):
     def set_resolution(self, resolution: float | None) -> None:
         """Define the simulation resolution as the fraction of the wavelength.
 
-        To define the wavelength as ¼λ, call .set_resolution(0.25). None restores the default of the element
-        order (0.33 for first order, 0.5 for second order elements).
+        To define the wavelength as ¼λ, call .set_resolution(0.25). None restores the default (0.33). Second order
+        elements accept up to 0.8 (first order: 0.5).
 
         Args:
             resolution (float | None): The desired wavelength fraction.

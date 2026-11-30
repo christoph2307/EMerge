@@ -337,7 +337,7 @@ def bulk_growth(error: np.ndarray, theta: float = 0.6, tets_per_mark: float = 1.
 
 
 def predict_growth(history: list[tuple[int, int, float]], convergence: float, safety: float = 0.7,
-                   p_default: float = 1.0, p_limits: tuple[float, float] = (0.3, 3.0)) -> tuple[float, float] | None:
+                   p_default: float = 1.0, p_limits: tuple[float, float] = (0.5, 3.0)) -> tuple[float, float] | None:
     """Predict the growth that brings the next |ΔS| below the convergence limit, from the convergence history.
 
     The change ΔS_k between the solutions on meshes k-1 and k estimates the error of mesh k-1, and the error is
@@ -350,16 +350,22 @@ def predict_growth(history: list[tuple[int, int, float]], convergence: float, sa
         safety: Aim for safety·convergence.
 
     Returns:
-        (growth, p) for the current (last) mesh, or None without history.
+        (growth, p) for the current (last) mesh, or None without a usable history: no pass pair yet, or a
+        |ΔS| that did not decrease or decreased slower than N^-p_limits[0]. Such a plateau (an error the
+        refinement does not reduce, or the pre-asymptotic range) would extrapolate to an enormous mesh.
     """
     pts = [(n0, d) for n0, _, d in history if d > 0 and n0 > 0]
     if not pts:
         return None
     if len(pts) >= 2:
+        if pts[-1][1] >= pts[-2][1]:
+            return None
         x = np.log([n for n, _ in pts[-3:]])
         y = np.log([d for _, d in pts[-3:]])
         slope = np.polyfit(x, y, 1)[0] if np.ptp(x) > 0 else -p_default
-        p = float(np.clip(-slope, *p_limits))
+        if -slope < p_limits[0]:
+            return None
+        p = float(min(-slope, p_limits[1]))
     else:
         p = p_default
     n_prev, d_last = pts[-1]
